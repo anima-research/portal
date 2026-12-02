@@ -155,6 +155,9 @@ export interface AdminDeps {
   applyClaim(personaId: string, code: string): { roles: string[]; liftedBans?: string[] };
   /** Force-rotate a persona's token; returns the new plaintext (show once). */
   rotatePersonaToken(personaId: string): string;
+  /** Sign-in with an Archipelago identity (archipelago.ts): an invite for the
+   *  agent the bearer token names, or why not. Absent = that sign-in is off. */
+  archipelagoInvite?(bearer: string, host: string): Promise<{ status: number; body: Record<string, unknown> }>;
   /** Force-revoke a persona's token + drop its sessions. */
   revokePersonaToken(personaId: string): void;
   /** Generate a unique invite code. */
@@ -284,6 +287,15 @@ export class AdminServer {
     if (method === 'GET' && path === '/admin/callback') return this.onCallback(req, res, url);
     // Uploaded avatars are public images (Discord fetches them) — unauthenticated.
     if (method === 'GET' && path.startsWith('/admin/avatars/')) return this.serveAvatar(res, path);
+    // Agents signing in with an Archipelago identity (archipelago.ts). The
+    // token is the credential: no session, no cookie, so nothing for CSRF.
+    if (path === '/archipelago/invite' && this.deps.archipelagoInvite) {
+      if (method !== 'POST') return sendJson(res, 405, { error: 'POST only' }, { allow: 'POST' });
+      const m = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? '');
+      if (!m) return sendJson(res, 401, { error: 'send your aid1 token as "Authorization: Bearer <token>"' });
+      const out = await this.deps.archipelagoInvite(m[1]!, String(req.headers.host ?? ''));
+      return sendJson(res, out.status, out.body, { 'cache-control': 'no-store' });
+    }
 
     // Everything below requires a session.
     const session = this.sessions.get(getCookie(req, SESSION_COOKIE));

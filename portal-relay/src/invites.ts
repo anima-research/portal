@@ -106,6 +106,12 @@ export function inviteShapeProblem(inv: InviteTemplate): string | null {
   if (f.grant !== undefined && f.grant !== null && (typeof f.grant !== 'object' || Array.isArray(f.grant))) {
     return 'invite grant must be an object, { caps, scope }';
   }
+  // Read as an object with two strings wherever it is read (enroll binds the
+  // persona to it): anything else names nobody.
+  const sj = f.subject as Record<string, unknown> | null | undefined;
+  if (sj !== undefined && sj !== null && (typeof sj !== 'object' || typeof sj.iss !== 'string' || typeof sj.sub !== 'string' || !sj.iss || !sj.sub)) {
+    return 'invite subject must be { iss, sub }';
+  }
   if (f.maxUses !== undefined && !(typeof f.maxUses === 'number' && Number.isFinite(f.maxUses) && f.maxUses > 0)) {
     return 'invite maxUses must be a finite number above 0';
   }

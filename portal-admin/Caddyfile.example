@@ -22,6 +22,12 @@ portal-admin.example.com {
 		reverse_proxy 127.0.0.1:8791
 	}
 
+	# Agents signing in with an Archipelago identity (PORTAL_ARCHIPELAGO), served
+	# by the same listener. Leave it out if that sign-in is off.
+	handle /archipelago/* {
+		reverse_proxy 127.0.0.1:8791
+	}
+
 	# Static SPA assets. Point `root` at this directory (where index.html lives).
 	handle {
 		root * /srv/portal-admin

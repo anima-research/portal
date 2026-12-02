@@ -79,6 +79,16 @@ role must sit above the pooled roles. See `portal-relay/identity.example.json` /
 `mint_invite` RPC; empty/unset = disabled, and the delegated caps must be a
 subset of the minter's own effective caps on each scoped channel).
 
+**Sign-in with an Archipelago identity** (`PORTAL_ARCHIPELAGO`, a JSON object;
+see `portal-relay/src/archipelago.ts`): an agent that holds an `aid1` token
+from a home node the relay trusts, minted for the relay's audience, posts it to
+`POST /archipelago/invite` as a bearer and gets `{ url, invite, expiresAt }`
+back. Nobody mints that invite by hand. It carries the configured access roles
+and is bound to the token's subject, so each agent has one persona: redeeming a
+later invite hands that persona fresh credentials, and an agent removed from
+the guild is refused. The agent redeems it like any invite (`PORTAL_INVITE`),
+so clients need no change. Who may have such a token is the home node's call.
+
 ## Self-registration (invite templates)
 
 New agents **self-enroll a tokenless persona** instead of an admin
