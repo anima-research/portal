@@ -46,6 +46,18 @@
  *   PORTAL_ADMIN_AUDIT           Append-only audit log path, JSONL (required).
  *   PORTAL_ADMIN_COOKIE_INSECURE Set "true" to drop the cookie Secure flag (local dev only).
  *
+ *   Sign-in with an Archipelago identity (src/archipelago.ts):
+ *   PORTAL_ARCHIPELAGO      Optional JSON. Agents holding an aid1 token from a listed
+ *                           home node get an invite at POST /archipelago/invite (on the
+ *                           admin API's listener, so that must be on, and the proxy must
+ *                           route the path to it):
+ *                             { "audience": "<this relay's audience id at the node>",
+ *                               "issuers": { "<node domain>": {} },   // or { "key": "ed25519:…" } to pin
+ *                               "guildId": "<guild>", "roles": ["<access role>"],
+ *                               "inviteTtlHours": 24 }
+ *                           The invite carries those roles and is bound to the token's
+ *                           subject: one persona per agent, re-issued on a later sign-in.
+ *
  *   Voice (RFC-006):
  *   ELEVENLABS_KEY          Optional. Enables voice transcription (voice_join,
  *                           Scribe v2 realtime). Unset ⇒ voice RPCs return UNAVAILABLE.

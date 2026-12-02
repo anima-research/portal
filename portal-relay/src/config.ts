@@ -8,6 +8,7 @@
  * Both are hot-reloaded on edit and mutable at runtime via the stores' APIs.
  */
 import type { Capability } from '@animalabs/portal-protocol';
+import { parseArchipelagoConfig, type ArchipelagoConfig, type ArchipelagoSubject } from './archipelago.js';
 
 // ── Identity file ──
 
@@ -18,6 +19,9 @@ export interface PersonaIdentity {
   avatar: string;
   /** Shared secret the client presents in `identify`. */
   token: string;
+  /** The Archipelago identity this persona is (archipelago.ts): set when it was
+   *  minted from an invite that sign-in gave out. One persona per subject. */
+  external?: ArchipelagoSubject;
 }
 
 export interface IdentityFile {
@@ -164,6 +168,13 @@ export interface InviteTemplate {
    * outstanding unclaimed codes. Also forensic provenance in invites.json.
    */
   mintedBy?: string;
+  /**
+   * The Archipelago identity this invite was given to (archipelago.ts). The
+   * persona it mints is bound to that subject; when the subject has a persona
+   * already, redeeming it hands that persona fresh credentials instead of
+   * minting another.
+   */
+  subject?: ArchipelagoSubject;
 }
 
 export interface InvitesFile {
@@ -285,6 +296,9 @@ export interface RelayConfig {
   voiceOutputStance?: 'refuse-all' | 'ungoverned';
   /** Admin panel / HTTP API (RFC-005). Undefined ⇒ disabled. */
   admin?: AdminConfig;
+  /** Sign-in with an Archipelago identity (archipelago.ts). Undefined ⇒ off.
+   *  Served by the admin API's listener, so it needs `admin` too. */
+  archipelago?: ArchipelagoConfig;
 }
 
 export function loadConfig(): RelayConfig {
@@ -324,6 +338,7 @@ export function loadConfig(): RelayConfig {
     allowPathFiles: process.env.PORTAL_ALLOW_PATH_FILES === 'true',
     replyLink: process.env.PORTAL_REPLY_LINK !== 'false',
     admin: loadAdminConfig(),
+    archipelago: parseArchipelagoConfig(process.env.PORTAL_ARCHIPELAGO),
   };
 }
 

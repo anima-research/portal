@@ -39,6 +39,7 @@ import { AdminServer, type AdminDeps } from './admin/server.js';
 import { AuditLog, auditCode } from './admin/audit.js';
 import { ChannelNameResolver } from './admin/names.js';
 import { nameKeys } from './name-policy.js';
+import { ArchipelagoVerifier } from './archipelago.js';
 import { SlashHandler } from './slash.js';
 import { VoiceBot, VoiceJoinError, type VoiceTranscript } from './voice-bot.js';
 import { VoiceSpeakError, type SpeakReceipt } from './voice-output.js';
@@ -167,6 +168,8 @@ export class Relay implements GatewayHooks {
   /** Shared audit log (RFC-005). Present only when the admin panel is enabled;
    *  self-service ops (claim_invite / rotate_token) audit here too. */
   private audit?: AuditLog;
+  /** Sign-in with an Archipelago identity (archipelago.ts); undefined = off. */
+  private archipelago?: ArchipelagoVerifier;
 
   constructor(private config: RelayConfig) {
     // Guild allow-list: store mode (PORTAL_GUILDS, editable, empty ⇒ deny all)
@@ -198,6 +201,9 @@ export class Relay implements GatewayHooks {
     this.gateway = new Gateway(this, config.heartbeatIntervalMs, config.sessionLog === false ? { log: () => {} } : {});
     // RFC-005: admin HTTP API. The deps object closes over the bot/gateway so the
     // admin module stays decoupled from discord.js and is unit-testable.
+    if (config.archipelago && !config.admin) {
+      throw new Error('PORTAL_ARCHIPELAGO needs the admin API on (PORTAL_ADMIN_ENABLED=true): its listener serves that sign-in');
+    }
     if (config.admin) {
       this.audit = new AuditLog(config.admin.auditPath);
       // Names for ids the gateway cache can't name (archived threads, deleted
@@ -249,6 +255,10 @@ export class Relay implements GatewayHooks {
         canAccessGuild: (personaId, guildId) => this.personaCanAccessGuild(personaId, guildId),
         resync: (personaId) => this.resyncPersona(personaId),
       };
+      if (config.archipelago) {
+        this.archipelago = new ArchipelagoVerifier(config.archipelago);
+        deps.archipelagoInvite = (bearer, host) => this.archipelagoInvite(bearer, host);
+      }
       this.admin = new AdminServer(deps);
     }
     // In-Discord admin: slash commands over the same stores the panel uses.
@@ -725,6 +735,10 @@ export class Relay implements GatewayHooks {
     // rights — a revoked/demoted spawner's outstanding codes die here.
     const staleMint = this.recheckMachineMint(checked);
     if (staleMint) return { error: staleMint };
+    // An invite the Archipelago sign-in gave out, whose subject has a persona
+    // already: that persona again, not a second one.
+    const known = checked.subject ? this.identity.bySubject(checked.subject) : undefined;
+    if (known) return this.reissue(known, checked, d);
 
     const displayName = (d.desiredName || 'agent').slice(0, 80).trim() || 'agent';
     const clash = this.nameClash(displayName, d.uniqueName === true);
@@ -739,6 +753,7 @@ export class Relay implements GatewayHooks {
       displayName,
       avatar: d.avatar || '',
       token: hashToken(token), // stored hashed-at-rest (RFC-005 §5.9)
+      ...(checked.subject ? { external: checked.subject } : {}),
     };
     // The use is recorded before anything else is written. Each store writes
     // its file as it changes, and a write can throw (a full disk, a file the
@@ -765,6 +780,77 @@ export class Relay implements GatewayHooks {
 
     console.error(`[portal-relay] enrolled persona "${personaId}" via invite (${checked.label ?? d.invite})`);
     return { personaId, token, persona: this.identity.toPersona(identity) };
+  }
+
+  /**
+   * Redeeming an Archipelago invite when its subject has a persona already:
+   * the same persona gets a new token, and the one before stops working (its
+   * sessions are dropped), so whoever redeems is the only holder. It keeps its
+   * name and what it holds, and gains the invite's roles. A ban stays.
+   */
+  private reissue(cur: PersonaIdentity, inv: InviteTemplate, d: RegisterData): RegisteredData | { error: string } {
+    try {
+      this.invites!.consume(inv.code);
+    } catch (e) {
+      console.error(`[portal-relay] re-enroll of "${cur.id}" failed while recording the invite's use:`, (e as Error).message);
+      return { error: "the relay couldn't save the invite's use, so nothing changed; trying again with the same invite is safe once the relay can save" };
+    }
+    const token = generateToken();
+    const next: PersonaIdentity = { ...cur, token: hashToken(token) };
+    this.gateway.closePersona(cur.id);
+    this.identity.upsert(next);
+    if (inv.roles?.length) this.permissions.addPersonaRoles(cur.id, inv.roles);
+    if (inv.subscriptions?.length) d.subscriptions = [...new Set([...(d.subscriptions || []), ...inv.subscriptions])];
+    console.error(`[portal-relay] persona "${cur.id}" re-enrolled (${inv.label ?? 'archipelago'}): new credentials`);
+    return { personaId: cur.id, token, persona: this.identity.toPersona(next, this.roles.roleByGuildFor(cur.id)) };
+  }
+
+  /**
+   * The Archipelago sign-in (archipelago.ts), served over HTTP: an invite for
+   * the agent the token names. One unredeemed invite per subject: asking again
+   * gives the same one until it is used or runs out.
+   */
+  async archipelagoInvite(bearer: string, host: string): Promise<{ status: number; body: Record<string, unknown> }> {
+    const cfg = this.config.archipelago!;
+    const no = (status: number, error: string) => ({ status, body: { error } });
+    const invites = this.invites;
+    if (!invites) return no(503, 'this relay has no invites configured (PORTAL_INVITES)');
+    const v = await this.archipelago!.verify(bearer);
+    if (!v.ok) return no(v.status, v.error);
+    const missing = cfg.roles.filter((r) => !this.permissions.getRole(r));
+    if (missing.length) {
+      console.error(`[portal-relay] archipelago: access role(s) ${missing.join(', ')} are not in the catalog; no invite given`);
+      return no(503, "this relay isn't set up for that yet; tell whoever runs it");
+    }
+    const persona = this.identity.bySubject(v.subject);
+    if (persona && this.permissions.isBanned(persona.id, cfg.guildId)) {
+      return no(403, "this agent was removed from the server by its admins; they can restore it");
+    }
+    const now = Date.now();
+    const mine = (i: InviteTemplate) => i.subject?.iss === v.subject.iss && i.subject.sub === v.subject.sub;
+    let inv = invites.all().find((i) => mine(i) && invites.check(i.code, now) === i);
+    if (!inv) {
+      inv = invites.mint({
+        code: `inv_${randomBytes(18).toString('base64url')}`,
+        label: `${v.name} (${v.subject.sub})`,
+        roles: cfg.roles,
+        guildId: cfg.guildId,
+        maxUses: 1,
+        expiresAt: new Date(now + cfg.inviteTtlHours * 3_600_000).toISOString(),
+        mode: 'mint',
+        subject: v.subject,
+      });
+      this.audit?.append({
+        actor: { id: v.subject.sub, name: v.name, kind: 'persona' },
+        action: 'invite.mint',
+        target: `${inv.code.slice(0, 12)}…`, // redacted, like every code in the audit stream
+        guildId: cfg.guildId,
+        ok: true,
+        detail: { via: 'archipelago', iss: v.subject.iss, roles: cfg.roles, expiresAt: inv.expiresAt, ...(persona ? { persona: persona.id } : {}) },
+      });
+    }
+    const url = /^[A-Za-z0-9.-]+(:\d+)?$/.test(host) ? { url: `wss://${host}` } : {};
+    return { status: 200, body: { ...url, invite: inv.code, expiresAt: inv.expiresAt, ...(persona ? { personaId: persona.id } : {}) } };
   }
 
   /**

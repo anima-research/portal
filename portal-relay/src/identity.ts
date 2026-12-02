@@ -8,6 +8,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { Persona } from '@animalabs/portal-protocol';
 import type { IdentityFile, PersonaIdentity } from './config.js';
+import type { ArchipelagoSubject } from './archipelago.js';
 import { WatchedFile } from './file-watch.js';
 
 export type IdentityChange =
@@ -95,6 +96,11 @@ export class IdentityStore {
       avatarUrl: this.avatarUrl(p),
       ...(roleByGuild && Object.keys(roleByGuild).length ? { roleByGuild } : {}),
     };
+  }
+
+  /** The persona that is this Archipelago identity, if one was minted for it. */
+  bySubject(s: ArchipelagoSubject): PersonaIdentity | undefined {
+    return this.all().find((p) => p.external?.iss === s.iss && p.external.sub === s.sub);
   }
 
   // ── Mutations (persist + emit) ──
