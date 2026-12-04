@@ -46,7 +46,7 @@ import {
 import type { IdentityStore } from '../identity.js';
 import { inviteShapeProblem, type InviteStore } from '../invites.js';
 import type { PermissionsStore } from '../permissions.js';
-import { auditCode, type AuditLog, type AuditRecord } from './audit.js';
+import { auditCode, redactInviteForAudit, type AuditLog, type AuditRecord } from './audit.js';
 import { canManageGuild } from './authz.js';
 import { clipToGuild, type ChannelLabel, type NameMaps, type RoleLabel } from './names.js';
 import { authorizeUrl, completeOAuth, OAuthError, type FetchLike } from './oauth.js';
@@ -1168,7 +1168,15 @@ export class AdminServer {
     } catch (e) {
       return sendJson(res, 409, err('CONFLICT', (e as Error).message));
     }
-    this.audit.append({ actor: this.actorOf(session), action: 'invite.mint', target: inv.code, guildId, ok: true, after: inv });
+    // Redact live invite code before writing to on-disk audit.jsonl (portal#106).
+    this.audit.append({
+      actor: this.actorOf(session),
+      action: 'invite.mint',
+      target: auditCode(inv.code),
+      guildId,
+      ok: true,
+      after: redactInviteForAudit(inv),
+    });
     sendJson(res, 200, { code: inv.code, invite: inv });
   }
 
@@ -1179,7 +1187,14 @@ export class AdminServer {
       return sendJson(res, 404, err('NOT_FOUND', 'no such invite in this guild'));
     }
     this.deps.invites!.revoke(code);
-    this.audit.append({ actor: this.actorOf(session), action: 'invite.revoke', target: code, guildId, ok: true, before: inv });
+    this.audit.append({
+      actor: this.actorOf(session),
+      action: 'invite.revoke',
+      target: auditCode(code),
+      guildId,
+      ok: true,
+      before: redactInviteForAudit(inv),
+    });
     sendJson(res, 200, { ok: true });
   }
 
@@ -1923,7 +1938,8 @@ export class AdminServer {
     // bits unknown. A shorter (hand-chosen) code is hidden outright, since a
     // prefix of it could be most of it (auditCode). Already-shortened ones
     // stay as they are.
-    const short = (c: unknown) => (typeof c !== 'string' || c.endsWith('…') ? c : auditCode(c));
+    const short = (c: unknown) =>
+      typeof c !== 'string' || c.endsWith('…') || c === '(code hidden)' ? c : auditCode(c);
     if (r.action.startsWith('invite.') || r.action === 'slash.invite' || r.action === 'claim_invite') r.target = short(r.target) as string | undefined;
     // For a guild admin: another guild's role names are dropped; a role that
     // no longer exists is shown as such (its name may have been another

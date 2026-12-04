@@ -44,6 +44,10 @@ export class PortalCcChannelServer {
   private wokenByPersona = new Map<string, Set<string>>();
   /** Per persona: how far this process has SHOWN each channel (see collectMissed). */
   private seenByPersona = new Map<string, Map<string, string>>();
+  /** Per persona, per channel: message ids already shown at/before the watermark
+   *  so same-millisecond catch-up folds include never-shown siblings without
+   *  duplicating already-shown ones (portal#100). */
+  private seenIdsByPersona = new Map<string, Map<string, Set<string>>>();
   private get wokenPings(): Set<string> {
     let set = this.wokenByPersona.get(this.client.personaId);
     if (!set) this.wokenByPersona.set(this.client.personaId, (set = new Set()));
@@ -176,7 +180,9 @@ export class PortalCcChannelServer {
     const personaId = this.client.personaId;
     let seen = this.seenByPersona.get(personaId);
     if (!seen) this.seenByPersona.set(personaId, (seen = new Map()));
-    return { client: this.client, agent: this.agent, woken: this.wokenPings, seen };
+    let seenIds = this.seenIdsByPersona.get(personaId);
+    if (!seenIds) this.seenIdsByPersona.set(personaId, (seenIds = new Map()));
+    return { client: this.client, agent: this.agent, woken: this.wokenPings, seen, seenIds };
   }
 
   private wireClient(): void {
@@ -359,11 +365,13 @@ export class PortalCcChannelServer {
         const upto = missed.lastAt ?? u.lastAt;
         if (!upto) continue;
         const since = [missed.since, b.seen.get(u.channelId)].filter((w): w is string => !!w).sort().pop();
-        if (since && since >= upto) continue; // everything unread was already shown
+        // Only skip when strictly past `upto`: if `since === upto`, a never-shown
+        // message in that exact millisecond must still be checked (portal#100).
+        if (since && since > upto) continue;
         // Never marked read: the lower bound is where the relay started
         // counting (older history was never unread). Without it — an older
         // relay — the channel's whole history would page first; note instead.
-        const floor = since ?? (missed.firstAt ? justBefore(missed.firstAt) : undefined);
+        const floor = since ?? missed.firstAt;
         if (!floor) {
           out.push({ channelId: u.channelId, unseen: [], messages: [], tooMany: missed.messages });
           continue;
@@ -376,12 +384,12 @@ export class PortalCcChannelServer {
           out.push({ channelId: u.channelId, unseen: [], messages: [], tooMany: missed.messages });
           continue;
         }
-        // The channel's own history, then each thread with replies past `since`.
+        // The channel's own history, then each thread with replies at/past `floor`.
         const threads = missed.threads ?? [];
         const pages: Array<PortalMessage[] | null> = [await this.pageWindow(b, u.channelId, undefined, floor, upto)];
         for (const th of threads) {
-          if (th.lastAt <= floor) continue;
-          const threadFloor = since ?? (th.firstAt ? justBefore(th.firstAt) : floor);
+          if (th.lastAt < floor) continue;
+          const threadFloor = since ?? th.firstAt ?? floor;
           pages.push(await this.pageWindow(b, u.channelId, th.threadId, threadFloor, upto));
         }
         const unseen = pages.includes(null)
@@ -450,7 +458,8 @@ export class PortalCcChannelServer {
       const { messages } = res;
       if (messages.length === 0) return fresh;
       const page = [...messages].sort(byCreatedAt);
-      fresh.push(...page.filter((m) => m.createdAt > since && m.createdAt <= upto));
+      const seenInChannel = b.seenIds?.get(channelId);
+      fresh.push(...filterWindowMessages(page, since, upto, seenInChannel));
       if (fresh.length > FOLD_BOUND) return null;
       // The page's newest message is past the ceiling: every later page is
       // newer still, so the window is closed (and testing the page's newest,
@@ -487,11 +496,13 @@ export class PortalCcChannelServer {
     for (;;) {
       if (messages.length === 0) return fresh;
       const page = [...messages].sort(byCreatedAt);
-      fresh.unshift(...page.filter((m) => m.createdAt > since && m.createdAt <= upto));
+      const seenInChannel = b.seenIds?.get(channelId);
+      fresh.unshift(...filterWindowMessages(page, since, upto, seenInChannel));
       if (fresh.length > FOLD_BOUND) return null;
-      // The page's oldest message is at or below the watermark: the window's
-      // floor is reached and nothing older is unseen.
-      if (page[0].createdAt <= since) return fresh;
+      // The page's oldest message is strictly below the watermark: the window's
+      // floor is reached and nothing older is unseen. Keep paging if it equals
+      // `since` because a full page could split same-millisecond twins (portal#100).
+      if (page[0].createdAt < since) return fresh;
       if (messages.length < FOLD_PAGE) return fresh;
       ({ messages } = await b.client.fetchHistory({
         channelId,
@@ -617,6 +628,14 @@ export class PortalCcChannelServer {
       }
       const prev = b.seen.get(f.channelId);
       if (!prev || upto > prev) b.seen.set(f.channelId, upto);
+      if (b.seenIds) {
+        let chSeen = b.seenIds.get(f.channelId);
+        if (!chSeen) b.seenIds.set(f.channelId, (chSeen = new Set()));
+        for (const m of f.unseen.slice(0, run)) chSeen.add(m.id);
+        for (const m of delivered) {
+          if (m.channelId === f.channelId && m.createdAt <= upto) chSeen.add(m.id);
+        }
+      }
       if (keep === null || keep.has(f.channelId)) continue;
       b.agent.state.markRead(f.channelId, upto);
       void b.client
@@ -804,6 +823,9 @@ interface Bound {
   woken: Set<string>;
   /** Per channel: how far this process has shown it (where the next fold starts). */
   seen: Map<string, string>;
+  /** Per channel: message ids already shown, preventing duplicate delivery when
+   *  re-scanning the watermark's exact millisecond (portal#100). */
+  seenIds?: Map<string, Set<string>>;
 }
 
 /** One followed channel's missed backlog, or why it wasn't folded. */
@@ -836,8 +858,27 @@ function justBefore(iso: string): string {
   return new Date(Date.parse(iso) - 1).toISOString();
 }
 
-function byCreatedAt(a: PortalMessage, b: PortalMessage): number {
-  return a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0;
+export function byCreatedAt(a: PortalMessage, b: PortalMessage): number {
+  if (a.createdAt < b.createdAt) return -1;
+  if (a.createdAt > b.createdAt) return 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/**
+ * Filter a history page to `[since, upto]` inclusive of the watermark
+ * millisecond, deduplicating any message id already shown in `seenIds`
+ * (portal#100: a never-shown message in the watermark's exact millisecond is
+ * never skipped forever).
+ */
+export function filterWindowMessages(
+  page: readonly PortalMessage[],
+  since: string,
+  upto: string,
+  seenIds?: ReadonlySet<string>,
+): PortalMessage[] {
+  return page.filter(
+    (m) => m.createdAt >= since && m.createdAt <= upto && !(seenIds?.has(m.id)),
+  );
 }
 
 /** De-duplicate messages by id, keeping first occurrence. */

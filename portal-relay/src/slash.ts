@@ -21,7 +21,7 @@ import type { AccessRole, PersonaIdentity } from './config.js';
 import { roleGrantsAccess, type PermissionsStore } from './permissions.js';
 import { LEVEL_CAPS, capsLabel, contributingRoles, removeFromGuild } from './access.js';
 import type { InviteStore } from './invites.js';
-import type { AuditLog } from './admin/audit.js';
+import { auditCode, auditCodeFingerprint, type AuditLog } from './admin/audit.js';
 
 // ── Wire-neutral shapes (DiscordBot ⇄ handler) ──
 
@@ -441,7 +441,9 @@ export class SlashHandler {
       guildId: inv.guildId,
       maxUses: 1,
     });
-    this.audit(inv, 'slash.invite', code, true, {
+    // Redact live invite code before writing to on-disk audit.jsonl (portal#106).
+    this.audit(inv, 'slash.invite', auditCode(code), true, {
+      codeSha256: auditCodeFingerprint(code),
       roles: names, label: inv.options.label, channelLevel: level,
       ...(inv.thread ? { ranInThread: inv.thread.id } : {}),
     });

@@ -283,13 +283,11 @@ test('a full page straddling the ceiling ends the walk without one more REST cal
   assert.equal(r.fetches.length, 2, 'the straddling page is the last call');
 });
 
-test('a message in the same millisecond as the watermark stays unshown (pins the CURRENT contract; portal#100 tracks whether it should change)', async () => {
-  // The watermark is S(5); 'twin' was written in that same millisecond after
-  // the mark was taken. The relay SERVES it (sinceCursor has zero low bits,
-  // a real id in the same ms sorts above it) and pageWindow's exclusive
-  // `> since` filter drops it — so it is neither shown nor marked past.
-  // This pin makes that boundary VISIBLE: a `>=` mutant shows the twin and
-  // goes red here, instead of silently changing the #100 edge.
+test('a never-shown message in the same millisecond as the watermark is folded and not skipped forever (portal#100)', async () => {
+  // The watermark is S(5); 'btwin' was written in that same millisecond after
+  // the mark was taken and was never shown. The relay serves it (sinceCursor
+  // has zero low bits), and pageWindow's inclusive `>= since` with seen-ID
+  // dedup folds it instead of dropping it forever.
   const twin = msg('btwin', B, S(5));
   const backlog = Array.from({ length: 20 }, (_, i) => msg(`b${i + 6}`, B, S(i + 6)));
   const r = relayClient({ messages: [twin, ...backlog, msg('a1', A, S(0))], watermarks: { [B]: S(5) } });
@@ -298,8 +296,8 @@ test('a message in the same millisecond as the watermark stays unshown (pins the
   await h.settle();
 
   const shown = shownIds(h.wakes[0].content).filter((id) => /^b/.test(id));
-  assert.ok(!shown.includes('btwin'), 'the same-ms twin is not folded (the #100 edge, unchanged)');
-  assert.deepEqual(shown, backlog.map((m) => m.id), 'everything above the watermark millisecond folds');
+  assert.ok(shown.includes('btwin'), 'the never-shown same-ms twin is folded (portal#100)');
+  assert.deepEqual(shown, ['btwin', ...backlog.map((m) => m.id)], 'twin and everything above the watermark fold oldest-first');
 });
 
 test('the backward fallback folds exactly FOLD_BOUND whole, like the forward walk (review r2)', async () => {
