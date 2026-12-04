@@ -36,7 +36,7 @@ import { ReadStateStore } from './read-state.js';
 import { RolePool } from './role-pool.js';
 import { WebhookPool } from './webhook-pool.js';
 import { AdminServer, type AdminDeps } from './admin/server.js';
-import { AuditLog, auditCode } from './admin/audit.js';
+import { AuditLog, auditCode, auditCodeFingerprint } from './admin/audit.js';
 import { ChannelNameResolver } from './admin/names.js';
 import { nameKeys } from './name-policy.js';
 import { SlashHandler } from './slash.js';
@@ -1058,10 +1058,10 @@ export class Relay implements GatewayHooks {
       // UNAUTHENTICATED register — the audit stream (panel, shippers,
       // backups) must not enable front-running the claim. A 12-char prefix
       // correlates with invites.json for forensics.
-      target: `${code.slice(0, 12)}…`,
+      target: auditCode(code),
       guildId: p.guildId,
       ok: true,
-      detail: { via: 'rpc', channels, caps, expiresAt, label: p.label },
+      detail: { via: 'rpc', codeSha256: auditCodeFingerprint(code), channels, caps, expiresAt, label: p.label },
     });
     return { code, expiresAt };
   }

@@ -9,6 +9,7 @@
  * built here. For now the value is traceability of in-band (API) changes, which
  * is the gap the RFC set out to close.
  */
+import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 
 /**
@@ -19,6 +20,28 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs';
  */
 export function auditCode(code: string): string {
   return code.length >= 28 ? `${code.slice(0, 12)}…` : '(code hidden)';
+}
+
+/**
+ * Non-reversible SHA-256 fingerprint for correlating an audit entry with an
+ * invite without writing the live bearer credential to disk (portal#106).
+ */
+export function auditCodeFingerprint(code: string): string {
+  return `sha256:${createHash('sha256').update(code, 'utf8').digest('hex').slice(0, 16)}`;
+}
+
+/**
+ * Return a copy of an invite object safe for on-disk audit logs: replaces the
+ * live bearer `code` with its redacted prefix and attaches `codeSha256`.
+ */
+export function redactInviteForAudit<T extends { code: string }>(
+  inv: T,
+): Omit<T, 'code'> & { code: string; codeSha256: string } {
+  return {
+    ...inv,
+    code: auditCode(inv.code),
+    codeSha256: auditCodeFingerprint(inv.code),
+  };
 }
 
 export interface AuditActor {
